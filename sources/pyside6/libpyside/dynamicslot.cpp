@@ -313,7 +313,21 @@ static ConnectionKey connectionKey(const QObject *sender, int senderIndex,
         break;
     }
     case DynamicSlot::SlotType::Callable:
-        method = callback;
+        // PYSIDE-2299: Anonymous callables that are repeatedly created from
+        // the same source must map to a single connection, else each connect
+        // accumulates a slot holding its callable, leaking until the sender
+        // dies. A function is interchangeable with another one built from the
+        // same code only when it captures nothing and carries no defaults;
+        // otherwise two instances can behave differently and have to stay
+        // apart, as in "for n in names: connect(lambda v=n: use(v))". Other
+        // callables (functools.partial, callable instances) have no code
+        // object and fall back to identity (still leak-prone, PYSIDE-2299).
+        method = reinterpret_cast<void *>(callback);
+        if (PyFunction_Check(callback) != 0
+            && PepFunction_GetClosure(callback) == nullptr
+            && PepFunction_GetDefaults(callback) == nullptr) {
+            method = reinterpret_cast<void *>(PyFunction_GET_CODE(callback));
+        }
         break;
     case DynamicSlot::SlotType::C_Function:
         object = PyCFunction_GetSelf(callback);
@@ -405,6 +419,12 @@ void registerSlotConnection(QObject *source, int signalIndex, PyObject *callback
     QObject::connect(source, &QObject::destroyed,
                      senderSignalDeletionTracker, &SenderSignalDeletionTracker::senderDestroyed,
                      Qt::UniqueConnection);
+}
+
+QMetaObject::Connection findSlotConnection(QObject *source, int signalIndex, PyObject *callback)
+{
+    auto it = connectionHash.find(connectionKey(source, signalIndex, callback));
+    return it != connectionHash.end() ? it.value() : QMetaObject::Connection{};
 }
 
 bool disconnectSlot(QObject *source, int signalIndex, PyObject *callback)

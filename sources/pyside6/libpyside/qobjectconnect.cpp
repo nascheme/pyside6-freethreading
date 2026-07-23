@@ -219,6 +219,19 @@ QMetaObject::Connection qobjectConnectCallback(QObject *source, const char *sign
     QMetaObject::Connection connection{};
     const bool connectByIndex = !receiver.forceDynamicSlot
                                 && receiver.receiver != nullptr && receiver.slotIndex != -1;
+
+    // PYSIDE-2299: For dynamic-slot connections, reuse an existing connection for
+    // the same callable (deduplicated by code object for anonymous functions).
+    // Without this, connecting the same lambda repeatedly to a long-lived sender
+    // accumulates one slot per connect, each holding its callable, until the
+    // sender dies (regressed when the GlobalReceiverV2 dedup was dropped).
+    if (!connectByIndex) {
+        if (auto existing = findSlotConnection(source, signalIndex, callback)) {
+            static_cast<FriendlyQObject *>(source)->connectNotify(signalMethod);
+            return existing;
+        }
+    }
+
     Py_BEGIN_ALLOW_THREADS // PYSIDE-2367, prevent threading deadlocks with connectNotify()
     if (connectByIndex) {
         connection = QMetaObject::connect(source, signalIndex,

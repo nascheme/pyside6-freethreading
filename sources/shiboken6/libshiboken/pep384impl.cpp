@@ -449,6 +449,13 @@ PyObject *PepFunction_GetDefaults(PyObject *function)
     return ob_ret != Py_None ? ob_ret : nullptr;
 }
 
+PyObject *PepFunction_GetClosure(PyObject *function)
+{
+    auto *ob_ret = PyObject_GetAttrString(function, "__closure__");
+    Py_XDECREF(ob_ret); // returns borrowed ref
+    return ob_ret != Py_None ? ob_ret : nullptr;
+}
+
 #endif // defined(Py_LIMITED_API) || defined(PYPY_VERSION)
 
 /*****************************************************************************

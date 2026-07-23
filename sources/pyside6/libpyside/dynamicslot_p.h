@@ -46,6 +46,11 @@ void registerSlotConnection(QObject *source, int signalIndex, PyObject *callback
                             const QMetaObject::Connection &connection);
 bool disconnectSlot(QObject *source, int signalIndex, PyObject *callback);
 
+// PYSIDE-2299: return an already registered connection for the same anonymous
+// callable (deduplicated by code object) so repeated connects do not accumulate.
+QMetaObject::Connection findSlotConnection(QObject *source, int signalIndex,
+                                           PyObject *callback);
+
 }
 
 #endif // DYNAMICSLOT_P_H

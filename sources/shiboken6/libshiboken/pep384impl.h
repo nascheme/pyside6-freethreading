@@ -350,6 +350,7 @@ inline int PepCode_GET_FLAGS(PepCodeObject *o) { return PepCode_Get(o, "co_flags
 inline int PepCode_GET_ARGCOUNT(PepCodeObject *o) { return PepCode_Get(o, "co_argcount"); }
 
 LIBSHIBOKEN_API PyObject *PepFunction_GetDefaults(PyObject *function);
+LIBSHIBOKEN_API PyObject *PepFunction_GetClosure(PyObject *function);
 
 /* Masks for co_flags above */
 #  define CO_OPTIMIZED    0x0001
@@ -370,9 +371,11 @@ inline int PepCode_Check(PyObject *o) { return PyCode_Check(o); }
 #  ifdef PYPY_VERSION
 
 LIBSHIBOKEN_API PyObject *PepFunction_GetDefaults(PyObject *function);
+LIBSHIBOKEN_API PyObject *PepFunction_GetClosure(PyObject *function);
 
 #    else
 #    define PepFunction_GetDefaults PyFunction_GetDefaults
+#    define PepFunction_GetClosure PyFunction_GET_CLOSURE
 #  endif // PYPY_VERSION
 #endif
 
