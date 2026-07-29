@@ -12,6 +12,7 @@
 #include <helper.h>
 #include <gilstate.h>
 #include <pep384ext.h>
+#include <sbkgilreplacement.h>
 
 #include <QtCore/qdebug.h>
 #include <QtCore/qcompare.h>
@@ -151,6 +152,12 @@ private:
 static void onPysideReceiverSlotDestroyed(void *data)
 {
     auto *pythonSelf = reinterpret_cast<PyObject *>(data);
+    // Own GIL: disconnectReceiver iterates/erases the global connectionHash and
+    // must be serialized against the other accessors. Acquire the guard here,
+    // while the thread state is still attached (before ALLOW_THREADS detaches
+    // Python) -- the guard needs an attached state to detach around a contended
+    // acquire. Holding it across the detached region is fine.
+    Shiboken::ObjectGraphGuard graphGuard;
     Py_BEGIN_ALLOW_THREADS
     disconnectReceiver(pythonSelf);
     Py_END_ALLOW_THREADS
@@ -353,6 +360,11 @@ public Q_SLOTS:
 void SenderSignalDeletionTracker::senderDestroyed(QObject *o)
 {
     Shiboken::GilState gil; // PYSIDE-3072
+    // Own GIL: iterating/erasing the global connectionHash must be serialized
+    // against registerSlotConnection/disconnectSlot. This slot is invoked by Qt
+    // signal delivery (possibly on a thread not inside a guarded wrapper), so
+    // guard it here. GilState above guarantees an attached thread state.
+    Shiboken::ObjectGraphGuard graphGuard;
     for (auto it = connectionHash.begin(); it != connectionHash.end(); ) {
         if (it.key().sender == o)
             it = connectionHash.erase(it);

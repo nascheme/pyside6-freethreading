@@ -2535,6 +2535,11 @@ void CppGenerator::writeMethodWrapper(TextStream &s, const OverloadData &overloa
     }
     s << ")\n{\n" << indent;
 
+    // own GIL: serialize entry into the binding layer so concurrent access to
+    // the same wrapper is safely serialized instead of crashing. No-op on
+    // GIL-enabled builds. Released around blocking calls via ALLOW_THREADS.
+    s << "Shiboken::ObjectGraphGuard graphGuard;\n";
+
     writeMethodWrapperPreamble(s, overloadData, classContext);
 
     s << '\n';

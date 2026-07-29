@@ -12,6 +12,7 @@
 #include "pep384impl_p.h"
 #include "sbkconverter.h"
 #include "sbkerrors.h"
+#include "sbkgilreplacement.h"
 #include "sbkfeature_base.h"
 #include "sbkstaticstrings.h"
 #include "sbkstaticstrings_p.h"
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <set>
@@ -55,6 +57,33 @@ static BaseWrapperGlobals *baseWrapperGlobals()
 
 namespace Shiboken
 {
+#ifdef Py_GIL_DISABLED
+// The own GIL, see sbkgilreplacement.h. These live here rather than in the
+// header so that there is exactly one mutex and one nesting depth per process:
+// definitions in the header end up private to each shared library that includes
+// it, and the lock would only exclude callers within the same library.
+PyMutex &objectGraphMutex()
+{
+    static PyMutex m{};
+    return m;
+}
+
+bool ownGilEnabled()
+{
+    static const bool enabled = [] {
+        const char *e = std::getenv("PYSIDE_OWN_GIL");
+        return e == nullptr || e[0] != '0';
+    }();
+    return enabled;
+}
+
+int &ownGilDepth()
+{
+    static thread_local int depth = 0;
+    return depth;
+}
+#endif // Py_GIL_DISABLED
+
 // Walk through the first level of non-user-type Sbk base classes relevant for
 // C++ object allocation. Return true from the predicate to terminate.
 template <class Predicate>
@@ -387,6 +416,7 @@ static int mainThreadDeletionHandler(void *)
 
 static void SbkDeallocWrapperCommon(PyObject *pyObj, bool canDelete)
 {
+    Shiboken::ObjectGraphGuard graphGuard;
     auto *sbkObj = reinterpret_cast<SbkObject *>(pyObj);
     PyTypeObject *pyType = Py_TYPE(pyObj);
 
@@ -1354,7 +1384,13 @@ bool wasCreatedByPython(SbkObject *pyObj)
 
 void callCppDestructors(SbkObject *pyObj)
 {
+    Shiboken::ObjectGraphGuard graphGuard;
     auto *priv = pyObj->d;
+    // Idempotent under the guard: a concurrent Shiboken.delete() of the same
+    // object may already have run the C++ destructor and cleared cptr. Running
+    // it again would null-deref / double-free at "sotp->cpp_dtor(cptr[0])".
+    if (priv->cptr == nullptr || !priv->validCppObject)
+        return;
     if (priv->isQAppSingleton && DestroyQApplication) {
         // PYSIDE-1470: Allow to destroy the application from Shiboken.
         DestroyQApplication();
@@ -1416,6 +1452,7 @@ void getOwnership(PyObject *pyObj)
 
 void releaseOwnership(SbkObject *sbkObj)
 {
+    Shiboken::ObjectGraphGuard graphGuard;
     // skip if the ownership have already moved to c++
     auto *ob  = reinterpret_cast<PyObject *>(sbkObj);
     auto *selfType = Py_TYPE(ob);
@@ -1442,12 +1479,14 @@ static void recursive_invalidate(PyObject *pyobj, std::set<SbkObject *> &seen);
 
 void invalidate(PyObject *pyobj)
 {
+    Shiboken::ObjectGraphGuard graphGuard;
     std::set<SbkObject *> seen;
     recursive_invalidate(pyobj, seen);
 }
 
 void invalidate(SbkObject *self)
 {
+    Shiboken::ObjectGraphGuard graphGuard;
     std::set<SbkObject *> seen;
     recursive_invalidate(self, seen);
 }
@@ -1728,6 +1767,7 @@ PyObject *newObjectForType(PyTypeObject *instanceType, void *cptr, bool hasOwner
 
 void destroy(SbkObject *self, void *cppData)
 {
+    Shiboken::ObjectGraphGuard graphGuard;
     // Skip if this is called with NULL pointer this can happen in derived classes
     if (!self)
         return;
@@ -1772,6 +1812,7 @@ void destroy(SbkObject *self, void *cppData)
 
 void removeParent(SbkObject *child, bool giveOwnershipBack, bool keepReference)
 {
+    Shiboken::ObjectGraphGuard graphGuard;
     ParentInfo *pInfo = child->d->parentInfo;
     if (!pInfo || !pInfo->parent) {
         if (pInfo && pInfo->hasWrapperRef) {
@@ -1810,6 +1851,7 @@ void removeParent(SbkObject *child, bool giveOwnershipBack, bool keepReference)
 
 void setParent(PyObject *parent, PyObject *child)
 {
+    Shiboken::ObjectGraphGuard graphGuard;
     if (!child || child == Py_None || child == parent)
         return;
 
@@ -1881,6 +1923,7 @@ void setParent(PyObject *parent, PyObject *child)
 
 void deallocData(SbkObject *self, bool cleanup)
 {
+    Shiboken::ObjectGraphGuard graphGuard;
     // Make cleanup if this is not a wrapper otherwise this will be done on wrapper destructor
     if(cleanup) {
         removeParent(self);

@@ -10,6 +10,7 @@
 #include <autodecref.h>
 #include <basewrapper.h>
 #include <sbkconverter.h>
+#include <sbkgilreplacement.h>
 #include <sbkpep.h>
 #include <sbktypefactory.h>
 #include <signature.h>
@@ -180,9 +181,16 @@ bool call(QObject *self, int methodIndex, PyObject *args, PyObject **retVal)
         }
     }
 
-    Py_BEGIN_ALLOW_THREADS
-    QMetaObject::metacall(self, QMetaObject::InvokeMetaMethod, method.methodIndex(), methArgs.data());
-    Py_END_ALLOW_THREADS
+    {
+        // The call blocks for a Qt::BlockingQueuedConnection until the receiving
+        // thread has run the slot, so release the own GIL as well: that thread
+        // needs it to get there.
+        Shiboken::ObjectGraphRelease ownRelease;
+        Py_BEGIN_ALLOW_THREADS
+        QMetaObject::metacall(self, QMetaObject::InvokeMetaMethod, method.methodIndex(),
+                              methArgs.data());
+        Py_END_ALLOW_THREADS
+    }
     if (retVal) {
         if (methArgs[0]) {
             static SbkConverter *qVariantTypeConverter = Shiboken::Conversions::getConverter("QVariant");

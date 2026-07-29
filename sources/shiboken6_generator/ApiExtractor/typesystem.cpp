@@ -83,7 +83,7 @@ public:
     bool m_stream = false;
     bool m_private = false;
     bool m_builtin = false;
-    bool m_usesGil = true;
+    bool m_usesGil = false; // PoC: force Py_MOD_GIL_NOT_USED for all modules
 };
 
 TypeEntryPrivate::TypeEntryPrivate(const QString &entryName, TypeEntry::Type t, const QVersionNumber &vr,
