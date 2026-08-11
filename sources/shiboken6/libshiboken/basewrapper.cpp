@@ -14,6 +14,7 @@
 #include "sbkerrors.h"
 #include "sbkgilreplacement.h"
 #include "sbkfeature_base.h"
+#include "sbkstatelock.h"
 #include "sbkstaticstrings.h"
 #include "sbkstaticstrings_p.h"
 #include "sbkstring.h"
@@ -711,6 +712,8 @@ static PyObject *_setupNew(PyObject *obSelf, PyTypeObject *subtype)
     d->referredObjects = nullptr;
     d->cppObjectCreated = 0;
     d->isQAppSingleton = 0;
+    d->pendingDestruction = 0;
+    d->activeCalls = 0;
     self->ob_dict = nullptr;
     self->weakreflist = nullptr;
     self->d = d;
@@ -1382,42 +1385,165 @@ bool wasCreatedByPython(SbkObject *pyObj)
     return pyObj->d->cppObjectCreated;
 }
 
+void extractDestructionLocked(SbkObject *self, DeferredActions &deferred)
+{
+    SBK_ASSERT_STATE_LOCKED();
+    auto *priv = self->d;
+    auto *sotp = PepType_SOTP(Shiboken::pyType(self));
+    // getDestructorEntries() only reads tp_bases and the type extension; no
+    // user code runs and nothing is allocated through Python.
+    if (sotp->is_multicpp) {
+        for (const auto &e : getDestructorEntries(self))
+            deferred.addDestructor(e.destructor, e.cppInstance);
+    } else {
+        deferred.addDestructor(sotp->cpp_dtor, priv->cptr[0]);
+    }
+    // Detach the pointers before unlocking: from here on no other thread can
+    // reach the C++ objects that are about to be destroyed.
+    delete[] priv->cptr;
+    priv->cptr = nullptr;
+    priv->validCppObject = false;
+}
+
+// Finish a destruction that extractDestructionLocked() has prepared. Runs with
+// no state lock held: releaseWrapper() takes the wrapper map lock and
+// invalidate() walks the object graph.
+static void finishDestruction(SbkObject *pyObj, bool releaseWrapper,
+                              DeferredActions &deferred)
+{
+    SBK_ASSERT_STATE_UNLOCKED();
+    if (releaseWrapper)
+        BindingManager::instance().releaseWrapper(pyObj);
+    invalidate(pyObj);
+    deferred.run();  // the C++ destructors
+}
+
 void callCppDestructors(SbkObject *pyObj)
 {
-    Shiboken::ObjectGraphGuard graphGuard;
-    auto *priv = pyObj->d;
-    // Idempotent under the guard: a concurrent Shiboken.delete() of the same
-    // object may already have run the C++ destructor and cleared cptr. Running
-    // it again would null-deref / double-free at "sotp->cpp_dtor(cptr[0])".
-    if (priv->cptr == nullptr || !priv->validCppObject)
-        return;
-    if (priv->isQAppSingleton && DestroyQApplication) {
+    SBK_ASSERT_STATE_UNLOCKED();
+    DeferredActions deferred;
+    bool destroyQApp = false;
+    bool releaseWrapper = false;
+    bool leftToLease = false;
+
+    {
+        StateLockGuard guard;
+        auto *priv = pyObj->d;
+        // Idempotent: a concurrent Shiboken.delete() of the same object may
+        // already have destroyed it or have destruction pending. Running the
+        // destructor again would null-deref / double-free.
+        if (priv->cptr == nullptr || !priv->validCppObject || priv->pendingDestruction)
+            return;
+        if (priv->isQAppSingleton && DestroyQApplication) {
+            destroyQApp = true;
+        } else {
+            // Mark first: no new call lease is handed out from here on, so no
+            // call can start using cptr behind the destruction.
+            priv->pendingDestruction = 1;
+            releaseWrapper = priv->containsCppWrapper;
+            if (priv->activeCalls == 0)
+                extractDestructionLocked(pyObj, deferred);
+            else
+                leftToLease = true;  // the last lease release finishes this
+        }
+    }
+
+    if (destroyQApp) {
         // PYSIDE-1470: Allow to destroy the application from Shiboken.
         DestroyQApplication();
         return;
     }
-    auto *sotp = PepType_SOTP(Shiboken::pyType(pyObj));
-    if (sotp->is_multicpp) {
-        callDestructor(getDestructorEntries(pyObj));
+    if (leftToLease)
+        return;
+
+    // Note the order change against the coarse-lock version: the wrapper is
+    // removed from the registry and invalidated *before* the C++ destructor
+    // runs, so no thread can look it up while the destructor is in progress.
+    finishDestruction(pyObj, releaseWrapper, deferred);
+}
+
+// ---- C++ call leases -------------------------------------------------------
+
+enum class LeaseFailure
+{
+    None,
+    NotInitialized, // Base constructor not called.
+    Deleted         // C++ object gone, or destruction pending.
+};
+
+static LeaseFailure acquireCallLeaseLocked(SbkObject *self)
+{
+    SBK_ASSERT_STATE_LOCKED();
+    auto *priv = self->d;
+    if (!priv->cppObjectCreated && isUserType(reinterpret_cast<PyObject *>(self)))
+        return LeaseFailure::NotInitialized;
+    if (!priv->validCppObject || priv->pendingDestruction || priv->cptr == nullptr)
+        return LeaseFailure::Deleted;
+    ++priv->activeCalls;
+    return LeaseFailure::None;
+}
+
+static void releaseCallLease(SbkObject *self)
+{
+    SBK_ASSERT_STATE_UNLOCKED();
+    DeferredActions deferred;
+    bool destroy = false;
+    bool releaseWrapper = false;
+
+    {
+        StateLockGuard guard;
+        auto *priv = self->d;
+        if (--priv->activeCalls == 0 && priv->pendingDestruction
+            && priv->cptr != nullptr) {
+            releaseWrapper = priv->containsCppWrapper;
+            extractDestructionLocked(self, deferred);
+            destroy = true;
+        }
+    }
+
+    if (destroy)
+        finishDestruction(self, releaseWrapper, deferred);
+}
+
+CallLease::CallLease(PyObject *pyObj)
+{
+    // Same acceptance as isValid(PyObject *): anything that is not a wrapper
+    // instance needs no lease.
+    if (pyObj == nullptr || pyObj == Py_None || PyType_Check(pyObj) != 0
+        || Py_TYPE(reinterpret_cast<PyObject *>(Py_TYPE(pyObj))) != SbkObjectType_TypeF()) {
+        m_valid = true;
+        return;
+    }
+
+    auto *self = reinterpret_cast<SbkObject *>(pyObj);
+    LeaseFailure failure = LeaseFailure::None;
+    {
+        StateLockGuard guard;
+        failure = acquireCallLeaseLocked(self);
+    }
+
+    if (failure == LeaseFailure::None) {
+        m_self = self;
+        m_valid = true;
+        return;
+    }
+
+    // Raising is a Python call-out and happens after the transaction.
+    if (failure == LeaseFailure::NotInitialized) {
+        PyErr_Format(PyExc_RuntimeError,
+                     "libshiboken: '__init__' method of object's base class (%s) not called.",
+                     Py_TYPE(pyObj)->tp_name);
     } else {
-        Shiboken::ThreadStateSaver threadSaver;
-        threadSaver.save();
-        sotp->cpp_dtor(pyObj->d->cptr[0]);
+        PyErr_Format(PyExc_RuntimeError,
+                     "libshiboken: Internal C++ object (%s) already deleted.",
+                     Py_TYPE(pyObj)->tp_name);
     }
+}
 
-    if (priv->validCppObject && priv->containsCppWrapper) {
-        BindingManager::instance().releaseWrapper(pyObj);
-    }
-
-    /* invalidate needs to be called before deleting pointer array because
-       it needs to delete entries for them from the BindingManager hash table;
-       also release wrapper explicitly if object contains C++ wrapper because
-       invalidate doesn't */
-    invalidate(pyObj);
-
-    delete[] priv->cptr;
-    priv->cptr = nullptr;
-    priv->validCppObject = false;
+CallLease::~CallLease()
+{
+    if (m_self != nullptr)
+        releaseCallLease(m_self);
 }
 
 bool hasOwnership(SbkObject *pyObj)
@@ -1427,21 +1553,32 @@ bool hasOwnership(SbkObject *pyObj)
 
 void getOwnership(SbkObject *sbkObj)
 {
-    // skip if already have the ownership
-    if (sbkObj->d->hasOwnership)
-        return;
+    SBK_ASSERT_STATE_UNLOCKED();
+    DeferredActions deferred;
+    bool revalidate = false;
 
-    // skip if this object has parent
-    if (sbkObj->d->parentInfo && sbkObj->d->parentInfo->parent)
-        return;
+    {
+        StateLockGuard guard;
+        auto *priv = sbkObj->d;
+        // skip if already have the ownership
+        if (priv->hasOwnership)
+            return;
+        // skip if this object has parent
+        if (priv->parentInfo && priv->parentInfo->parent)
+            return;
 
-    // Get back the ownership
-    sbkObj->d->hasOwnership = true;
+        // Get back the ownership
+        priv->hasOwnership = true;
 
-    if (sbkObj->d->containsCppWrapper)
-        Py_DECREF(reinterpret_cast<PyObject *>(sbkObj)); // Remove extra ref
-    else
-        makeValid(sbkObj); // Make the object valid again
+        if (priv->containsCppWrapper)
+            deferred.addDecref(sbkObj);  // Remove extra ref
+        else
+            revalidate = true;
+    }
+
+    if (revalidate)
+        makeValid(sbkObj);  // Make the object valid again; walks the graph
+    deferred.run();
 }
 
 void getOwnership(PyObject *pyObj)
@@ -1452,21 +1589,39 @@ void getOwnership(PyObject *pyObj)
 
 void releaseOwnership(SbkObject *sbkObj)
 {
-    Shiboken::ObjectGraphGuard graphGuard;
-    // skip if the ownership have already moved to c++
-    auto *ob  = reinterpret_cast<PyObject *>(sbkObj);
+    SBK_ASSERT_STATE_UNLOCKED();
+    auto *ob = reinterpret_cast<PyObject *>(sbkObj);
     auto *selfType = Py_TYPE(ob);
-    if (!sbkObj->d->hasOwnership || Shiboken::Conversions::pythonTypeIsValueType(PepType_SOTP(selfType)->converter))
-        return;
+    const bool isValueType =
+        Shiboken::Conversions::pythonTypeIsValueType(PepType_SOTP(selfType)->converter);
+    bool needsInvalidate = false;
 
-    // remove object ownership
-    sbkObj->d->hasOwnership = false;
+    {
+        StateLockGuard guard;
+        auto *priv = sbkObj->d;
+        // skip if the ownership have already moved to c++
+        if (!priv->hasOwnership || isValueType)
+            return;
 
-    // If We have control over object life
-    if (sbkObj->d->containsCppWrapper)
-        Py_INCREF(ob); // keep the python object alive until the wrapper destructor call
-    else
-        invalidate(sbkObj); // If I do not know when this object will die We need to invalidate this to avoid use after
+        // remove object ownership
+        priv->hasOwnership = false;
+
+        // If We have control over object life
+        if (priv->containsCppWrapper) {
+            // Pinning increment: an incref cannot run user code, so it is one
+            // of the audited exceptions to the "no refcount work" rule. Keeps
+            // the Python object alive until the wrapper destructor call.
+            Py_INCREF(ob);
+        } else {
+            needsInvalidate = true;
+        }
+    }
+
+    // If I do not know when this object will die We need to invalidate this to
+    // avoid use after free. Walks the graph and touches the wrapper map, so it
+    // runs outside the transaction.
+    if (needsInvalidate)
+        invalidate(sbkObj);
 }
 
 void releaseOwnership(PyObject *pyObj)
@@ -1810,9 +1965,10 @@ void destroy(SbkObject *self, void *cppData)
     // After this point the object can be death do not use the self pointer bellow
 }
 
-void removeParent(SbkObject *child, bool giveOwnershipBack, bool keepReference)
+void removeParentLocked(SbkObject *child, bool giveOwnershipBack,
+                        bool keepReference, DeferredActions &deferred)
 {
-    Shiboken::ObjectGraphGuard graphGuard;
+    SBK_ASSERT_STATE_LOCKED();
     ParentInfo *pInfo = child->d->parentInfo;
     if (!pInfo || !pInfo->parent) {
         if (pInfo && pInfo->hasWrapperRef) {
@@ -1836,7 +1992,7 @@ void removeParent(SbkObject *child, bool giveOwnershipBack, bool keepReference)
         child->d->containsCppWrapper) {
         //If have already a extra ref remove this one
         if (pInfo->hasWrapperRef)
-            Py_DECREF(child);
+            deferred.addDecref(child);
         else
             pInfo->hasWrapperRef = true;
         return;
@@ -1845,13 +2001,76 @@ void removeParent(SbkObject *child, bool giveOwnershipBack, bool keepReference)
     // Transfer ownership back to Python
     child->d->hasOwnership = giveOwnershipBack;
 
-    // Remove parent ref
-    Py_DECREF(child);
+    // Remove parent ref. This can be the last one: it must not run while the
+    // graph is locked, because deallocation re-enters the binding layer.
+    deferred.addDecref(child);
+}
+
+void removeParent(SbkObject *child, bool giveOwnershipBack, bool keepReference)
+{
+    SBK_ASSERT_STATE_UNLOCKED();
+    DeferredActions deferred;
+    {
+        StateLockGuard guard;
+        removeParentLocked(child, giveOwnershipBack, keepReference, deferred);
+    }
+    deferred.run();
+}
+
+// Result of the setParent() transaction, for the diagnostics that must not be
+// printed while the state lock is held.
+enum class SetParentResult
+{
+    Done,
+    ReAddedChild
+};
+
+static SetParentResult setParentLocked(SbkObject *parent, SbkObject *child,
+                                       DeferredActions &deferred)
+{
+    SBK_ASSERT_STATE_LOCKED();
+    const bool parentIsNull = parent == nullptr;
+
+    if (!parentIsNull) {
+        // Plain operator new, not a Python allocation: permitted under the
+        // state lock.
+        if (!parent->d->parentInfo)
+            parent->d->parentInfo = new ParentInfo;
+
+        // do not re-add a child
+        if (child->d->parentInfo && child->d->parentInfo->parent == parent)
+            return SetParentResult::ReAddedChild;
+    }
+
+    ParentInfo *pInfo = child->d->parentInfo;
+    const bool hasAnotherParent = pInfo && pInfo->parent && pInfo->parent != parent;
+
+    // check if we need to remove this child from the old parent
+    if (parentIsNull || hasAnotherParent)
+        removeParentLocked(child, false, false, deferred);
+
+    // Add the child to the new parent
+    pInfo = child->d->parentInfo;
+    if (!parentIsNull) {
+        if (!pInfo)
+            pInfo = child->d->parentInfo = new ParentInfo;
+
+        pInfo->parent = parent;
+        parent->d->parentInfo->children.insert(child);
+
+        // Add Parent ref (pinning increment, see releaseOwnership())
+        Py_INCREF(reinterpret_cast<PyObject *>(child));
+
+        // Remove ownership
+        child->d->hasOwnership = false;
+    }
+
+    return SetParentResult::Done;
 }
 
 void setParent(PyObject *parent, PyObject *child)
 {
-    Shiboken::ObjectGraphGuard graphGuard;
+    SBK_ASSERT_STATE_UNLOCKED();
     if (!child || child == Py_None || child == parent)
         return;
 
@@ -1872,49 +2091,26 @@ void setParent(PyObject *parent, PyObject *child)
         return;
     }
 
-    bool parentIsNull = !parent || parent == Py_None;
-    auto *parent_ = reinterpret_cast<SbkObject *>(parent);
+    const bool parentIsNull = !parent || parent == Py_None;
+    auto *parent_ = parentIsNull ? nullptr : reinterpret_cast<SbkObject *>(parent);
     auto *child_ = reinterpret_cast<SbkObject *>(child);
-
-    if (!parentIsNull) {
-        if (!parent_->d->parentInfo)
-            parent_->d->parentInfo = new ParentInfo;
-
-        // do not re-add a child
-        if (child_->d->parentInfo && (child_->d->parentInfo->parent == parent_)) {
-            if (Shiboken::pyVerbose()) {
-                std::cerr << "Warning: Attempt to re-add child "
-                          << child << '/' << Py_TYPE(child)->tp_name << " to parent "
-                          << parent << '/' << Py_TYPE(parent)->tp_name << '\n';
-            }
-            return;
-        }
-    }
-
-    ParentInfo *pInfo = child_->d->parentInfo;
-    bool hasAnotherParent = pInfo && pInfo->parent && pInfo->parent != parent_;
 
     //Avoid destroy child during reparent operation
     Py_INCREF(child);
 
-    // check if we need to remove this child from the old parent
-    if (parentIsNull || hasAnotherParent)
-        removeParent(child_);
+    DeferredActions deferred;
+    SetParentResult result{};
+    {
+        StateLockGuard guard;
+        result = setParentLocked(parent_, child_, deferred);
+    }
+    deferred.run();
 
-    // Add the child to the new parent
-    pInfo = child_->d->parentInfo;
-    if (!parentIsNull) {
-        if (!pInfo)
-            pInfo = child_->d->parentInfo = new ParentInfo;
-
-        pInfo->parent = parent_;
-        parent_->d->parentInfo->children.insert(child_);
-
-        // Add Parent ref
-        Py_INCREF(child);
-
-        // Remove ownership
-        child_->d->hasOwnership = false;
+    if (result == SetParentResult::ReAddedChild && Shiboken::pyVerbose()) {
+        // I/O: never under the state lock.
+        std::cerr << "Warning: Attempt to re-add child "
+                  << child << '/' << Py_TYPE(child)->tp_name << " to parent "
+                  << parent << '/' << Py_TYPE(parent)->tp_name << '\n';
     }
 
     // Remove previous safe ref
@@ -1968,30 +2164,27 @@ static inline bool isNone(const PyObject *o)
     return o == nullptr || o == Py_None;
 }
 
-static void removeRefCountKey(SbkObject *self, const std::string &key)
+static void removeRefCountKeyLocked(SbkObject *self, const std::string &key,
+                                    DeferredActions &deferred)
 {
+    SBK_ASSERT_STATE_LOCKED();
     if (self->d->referredObjects) {
         const auto iterPair = self->d->referredObjects->equal_range(key);
-        if (iterPair.first != iterPair.second) {
-            decRefPyObjectList(iterPair.first, iterPair.second);
-            self->d->referredObjects->erase(iterPair.first, iterPair.second);
-        }
+        for (auto it = iterPair.first; it != iterPair.second; ++it)
+            deferred.addDecref(it->second);
+        self->d->referredObjects->erase(iterPair.first, iterPair.second);
     }
 }
 
-void keepReference(SbkObject *self, const char *keyC, PyObject *referredObject, bool append)
+static void keepReferenceLocked(SbkObject *self, const std::string &key,
+                                PyObject *referredObject, bool append,
+                                DeferredActions &deferred)
 {
-    std::string key(keyC);
-
-    if (isNone(referredObject)) {
-        removeRefCountKey(self, key);
-        return;
-    }
-
+    SBK_ASSERT_STATE_LOCKED();
     if (!self->d->referredObjects) {
         self->d->referredObjects =
             new Shiboken::RefCountMap{RefCountMap::value_type{key, referredObject}};
-        Py_INCREF(referredObject);
+        Py_INCREF(referredObject);  // pinning increment
         return;
     }
 
@@ -2003,29 +2196,67 @@ void keepReference(SbkObject *self, const char *keyC, PyObject *referredObject, 
     }
 
     if (!append && iterPair.first != iterPair.second) {
-        decRefPyObjectList(iterPair.first, iterPair.second);
+        for (auto it = iterPair.first; it != iterPair.second; ++it)
+            deferred.addDecref(it->second);
         refCountMap.erase(iterPair.first, iterPair.second);
     }
 
     refCountMap.insert(RefCountMap::value_type{key, referredObject});
-    Py_INCREF(referredObject);
+    Py_INCREF(referredObject);  // pinning increment
+}
+
+void keepReference(SbkObject *self, const char *keyC, PyObject *referredObject, bool append)
+{
+    SBK_ASSERT_STATE_UNLOCKED();
+    std::string key(keyC);  // allocate the key before the transaction
+
+    DeferredActions deferred;
+    {
+        StateLockGuard guard;
+        if (isNone(referredObject))
+            removeRefCountKeyLocked(self, key, deferred);
+        else
+            keepReferenceLocked(self, key, referredObject, append, deferred);
+    }
+    deferred.run();
 }
 
 void removeReference(SbkObject *self, const char *key, PyObject *referredObject)
 {
-    if (!isNone(referredObject))
-        removeRefCountKey(self, std::string(key));
+    SBK_ASSERT_STATE_UNLOCKED();
+    if (isNone(referredObject))
+        return;
+
+    const std::string keyString(key);
+    DeferredActions deferred;
+    {
+        StateLockGuard guard;
+        removeRefCountKeyLocked(self, keyString, deferred);
+    }
+    deferred.run();
 }
 
-void clearReferences(SbkObject *self)
+void clearReferencesLocked(SbkObject *self, DeferredActions &deferred)
 {
+    SBK_ASSERT_STATE_LOCKED();
     if (!self->d->referredObjects)
         return;
 
     RefCountMap &refCountMap = *(self->d->referredObjects);
     for (auto it = refCountMap.begin(), end = refCountMap.end(); it != end; ++it)
-        Py_DECREF(it->second);
-    self->d->referredObjects->clear();
+        deferred.addDecref(it->second);
+    refCountMap.clear();
+}
+
+void clearReferences(SbkObject *self)
+{
+    SBK_ASSERT_STATE_UNLOCKED();
+    DeferredActions deferred;
+    {
+        StateLockGuard guard;
+        clearReferencesLocked(self, deferred);
+    }
+    deferred.run();
 }
 
 SbkConverter *getConverter(PyTypeObject *type)

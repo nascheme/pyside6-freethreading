@@ -20,6 +20,7 @@
 #include "sbkenum.h"
 #include "sbkerrors.h"
 #include "sbkmodule.h"
+#include "sbkstatelock.h"
 #include "sbkstring.h"
 #include "sbkstaticstrings.h"
 #include "sbktypefactory.h"

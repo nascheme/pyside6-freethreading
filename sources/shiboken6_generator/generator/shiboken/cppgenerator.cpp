@@ -2535,10 +2535,10 @@ void CppGenerator::writeMethodWrapper(TextStream &s, const OverloadData &overloa
     }
     s << ")\n{\n" << indent;
 
-    // own GIL: serialize entry into the binding layer so concurrent access to
-    // the same wrapper is safely serialized instead of crashing. No-op on
-    // GIL-enabled builds. Released around blocking calls via ALLOW_THREADS.
-    s << "Shiboken::ObjectGraphGuard graphGuard;\n";
+    // No wrapper-wide lock is taken here. Shared binding state is protected by
+    // short transactions on the state lock (sbkstatelock.h) inside the
+    // functions that own it, and the C++ object used by this call is kept alive
+    // by the call leases written by writeCallLease().
 
     writeMethodWrapperPreamble(s, overloadData, classContext);
 
@@ -2735,7 +2735,8 @@ void CppGenerator::writeCppSelfDefinition(TextStream &s,
     const QString className = useWrapperClass
         ? context.wrapperName() : getFullTypeName(metaClass);
 
-    writeInvalidPyObjectCheck(s, PYTHON_SELF_VAR, errorReturn);
+    // Lease the C++ object for the rest of this wrapper's scope.
+    writeCallLease(s, PYTHON_SELF_VAR, errorReturn);
 
     if (flags.testFlag(CppSelfAsReference)) {
          writeCppSelfVarDef(s, flags | CppSelfDefinitionFlag::MaybeUnused);
@@ -2835,10 +2836,29 @@ void CppGenerator::writeFunctionReturnErrorCheckSection(TextStream &s,
     s << errorReturn << outdent << "}\n";
 }
 
-void CppGenerator::writeInvalidPyObjectCheck(TextStream &s, const QString &pyObj,
-                                             ErrorReturn errorReturn)
+// Name of the lease variable for a wrapper expression ("self", "pyArgs[0]").
+static QString leaseVariableName(const QString &pyObj)
 {
-    s << "if (!Shiboken::Object::isValid(" << pyObj << "))\n"
+    QString result = "sbkLease_"_L1 + pyObj;
+    for (QChar &c : result) {
+        if (!c.isLetterOrNumber())
+            c = u'_';
+    }
+    return result;
+}
+
+void CppGenerator::writeCallLease(TextStream &s, const QString &pyObj,
+                                  ErrorReturn errorReturn)
+{
+    // The lease replaces "if (!Shiboken::Object::isValid(x)) return ...". The
+    // check alone was only sufficient while one coarse lock was held from
+    // wrapper entry to wrapper exit; without it, a concurrent Shiboken.delete()
+    // could free the C++ object between the check and the call. The lease is
+    // declared in the same scope as the call that uses the pointer, so it is
+    // released by its destructor on every exit path.
+    const QString leaseVar = leaseVariableName(pyObj);
+    s << "Shiboken::Object::CallLease " << leaseVar << '{' << pyObj << "};\n"
+        << "if (!" << leaseVar << ")\n"
         << indent << errorReturn << outdent;
 }
 
@@ -2978,7 +2998,7 @@ qsizetype CppGenerator::writeArgumentConversion(TextStream &s,
     if (argType.typeEntry()->isCustom() || argType.typeEntry()->isVarargs())
         return result;
     if (argType.isWrapperType())
-        writeInvalidPyObjectCheck(s, pyArgName, errorReturn);
+        writeCallLease(s, pyArgName, errorReturn);
     result = writePythonToCppTypeConversion(s, argType, pyArgName, argName, context, defaultValue);
     if (castArgumentAsUnused)
         s << sbkUnusedVariableCast(argName);

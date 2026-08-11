@@ -7,6 +7,7 @@
 
 #include "sbkpython.h"
 #include "basewrapper.h"
+#include "sbkstatelock.h"
 
 #include <unordered_map>
 #include <set>
@@ -69,6 +70,15 @@ struct SbkObjectPrivate
     /// PYSIDE-1470: Marked as true if this is the Q*Application singleton.
     /// This bit allows app deletion from shiboken?.delete() .
     unsigned int isQAppSingleton : 1;
+    /// Set once destruction has been requested (Shiboken.delete(), C++ side
+    /// destruction). No new call lease is handed out from that point on, so the
+    /// object is unreachable for new calls while in-flight calls finish.
+    /// State lock.
+    unsigned int pendingDestruction : 1;
+    /// Number of C++ calls currently using cptr under a call lease. The C++
+    /// object is not destroyed while this is non-zero; the last lease release
+    /// runs a destruction that was requested meanwhile. State lock.
+    unsigned int activeCalls;
     /// Information about the object parents and children, may be null.
     Shiboken::ParentInfo *parentInfo;
     /// Manage reference count of objects that are referred to but not owned from.
@@ -137,6 +147,20 @@ int getNumberOfCppBaseClasses(PyTypeObject *baseType);
 
 namespace Object
 {
+// State-lock transactions.
+//
+// The "Locked" suffix means: the caller holds the state lock, and the function
+// obeys the contract documented in sbkstatelock.h - no Python call-out, no
+// decref, no destructor, no other lock. Anything of that kind is collected in
+// the DeferredActions list and run by the caller after unlocking.
+
+void removeParentLocked(SbkObject *child, bool giveOwnershipBack,
+                        bool keepReference, DeferredActions &deferred);
+void clearReferencesLocked(SbkObject *self, DeferredActions &deferred);
+/// Detach cptr from the wrapper and hand the destructor calls to \a deferred.
+/// The caller must have set pendingDestruction and seen activeCalls == 0.
+void extractDestructionLocked(SbkObject *self, DeferredActions &deferred);
+
 /**
 *   Decrements the reference counters of every object referred by self.
 *   \param self    the wrapper instance that keeps references to other objects.
